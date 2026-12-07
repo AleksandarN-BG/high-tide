@@ -19,16 +19,30 @@
 
 from bisect import bisect_right
 
-from gi.repository import Adw, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
 from ..disconnectable_iface import IDisconnectable
 
 
 class HTLine(GObject.Object):
-    def __init__(self, text="", time=None):
+    def __init__(self, text="", time=None, syllables=()):
         super().__init__()
         self.text = text
         self.time = time
+        # Per syllable: its start, and the byte where it ends for Pango
+        self.starts = [start for start, _, _, _ in syllables]
+        self.byte_ends = [len(text[:end].encode()) for _, _, _, end in syllables]
+        self.byte_len = len(text.encode())
+
+    def attributes(self, time_ms):
+        """Dims whatever of the line is not sung yet at time_ms."""
+        sung = bisect_right(self.starts, time_ms)
+        attrs = Pango.AttrList()
+        dim = Pango.attr_foreground_alpha_new(int(0.4 * 65535))
+        dim.start_index = self.byte_ends[sung - 1] if sung else 0
+        dim.end_index = self.byte_len
+        attrs.insert(dim)
+        return attrs
 
 
 class LineItemFactory(Gtk.SignalListItemFactory):
@@ -37,6 +51,7 @@ class LineItemFactory(Gtk.SignalListItemFactory):
         self.widget = widget
         self.connect("setup", self._on_setup)
         self.connect("bind", self._on_bind)
+        self.connect("unbind", self._on_unbind)
 
     def _on_setup(self, factory, list_item):
         label = Gtk.Label(
@@ -70,6 +85,19 @@ class LineItemFactory(Gtk.SignalListItemFactory):
         timed = self.widget.has_timestamps
         list_item.set_activatable(timed)
         list_item.set_focusable(timed)
+
+        # Rows are recycled: start plain, and let the widget mark the sung line
+        label.set_attributes(None)
+        self.widget.labels[list_item.get_position()] = label
+        self.widget._sung = None
+
+    def _on_unbind(self, factory, list_item):
+        label = list_item.get_child()
+        label.set_attributes(None)
+        labels = self.widget.labels
+        position = next((p for p, l in labels.items() if l is label), None)
+        if position is not None:
+            del labels[position]
 
 
 @Gtk.Template(resource_path="/io/github/nokse22/high-tide/ui/widgets/lyrics_widget.ui")
@@ -110,9 +138,15 @@ class HTLyricsWidget(Gtk.Box, IDisconnectable):
         # Returns the playback position in nanoseconds, or None; set by the window
         self.position_func = None
         self.times = []
+        self.labels = {}
+        self.word_synced = False
+        # (line index, syllables sung) last drawn
+        self._sung = None
         # Follows the song between the player's once-a-second updates, only
-        # while it plays and the lyrics are on screen
+        # while it plays and the lyrics are on screen: a frame tick for words,
+        # a 100 ms timer for lines
         self.playing = False
+        self._tick_id = None
         self._timer_id = None
         self.connect("map", lambda *_: self._update_clock())
         self.connect("unmap", lambda *_: self._update_clock())
@@ -141,13 +175,15 @@ class HTLyricsWidget(Gtk.Box, IDisconnectable):
         """Set the lyrics.
 
         Args:
-            kind (str): "line" or "plain", see lib/lyrics.py
+            kind (str): "word", "line" or "plain", see lib/lyrics.py
             lines (list[lyrics.Line]): the lines
         """
         self.stack.set_visible_child_name("lyrics_page")
         self.list_store.remove_all()
 
         self.has_timestamps = kind != "plain"
+        self.word_synced = kind == "word"
+        self._sung = None
         self._set_detached(False)
         if self.has_timestamps:
             self.list_view.remove_css_class("plain")
@@ -162,9 +198,10 @@ class HTLyricsWidget(Gtk.Box, IDisconnectable):
 
         self.list_view.set_model(self.selection_model)
 
-        self.list_store.splice(
-            0, 0, [HTLine(line.text, line.time_ms) for line in lines]
-        )
+        self.list_store.splice(0, 0, [
+            HTLine(line.text, line.time_ms, line.syllables if self.word_synced else ())
+            for line in lines
+        ])
         self.times = [line.time_ms for line in lines] if self.has_timestamps else []
 
         self._reset_scroll()
@@ -183,7 +220,9 @@ class HTLyricsWidget(Gtk.Box, IDisconnectable):
         # Reset selection model
         self.selection_model = None
         self.has_timestamps = False
+        self.word_synced = False
         self.times = []
+        self._sung = None
         self._set_detached(False)
         self._update_clock()
         self._reset_scroll()
@@ -194,9 +233,16 @@ class HTLyricsWidget(Gtk.Box, IDisconnectable):
 
     def _update_clock(self):
         running = self.has_timestamps and self.playing and self.get_mapped()
-        if running and self._timer_id is None:
+        want_tick = running and self.word_synced
+        want_timer = running and not self.word_synced
+        if want_tick and self._tick_id is None:
+            self._tick_id = self.add_tick_callback(self._on_tick)
+        elif not want_tick and self._tick_id is not None:
+            self.remove_tick_callback(self._tick_id)
+            self._tick_id = None
+        if want_timer and self._timer_id is None:
             self._timer_id = GLib.timeout_add(100, self._on_tick)
-        elif not running and self._timer_id is not None:
+        elif not want_timer and self._timer_id is not None:
             GLib.source_remove(self._timer_id)
             self._timer_id = None
 
@@ -210,6 +256,7 @@ class HTLyricsWidget(Gtk.Box, IDisconnectable):
 
         time_ms = time_seconds * 1000
         self._go_to(self._index_at(time_ms))
+        self._mark_sung(time_ms)
 
     def _index_at(self, time_ms):
         return max(0, bisect_right(self.times, time_ms) - 1)
@@ -218,10 +265,33 @@ class HTLyricsWidget(Gtk.Box, IDisconnectable):
         position = self.position_func() if self.position_func else None
         if position is None or not self.has_timestamps or not self.times:
             return True
-        new_index = self._index_at(position / 1_000_000)
+        time_ms = position / 1_000_000
+        new_index = self._index_at(time_ms)
         if new_index != self.prev_index:
             self._go_to(new_index)
+        self._mark_sung(time_ms)
         return True
+
+    def _mark_sung(self, time_ms):
+        """Dims the not yet sung syllables of the current line."""
+        if not self.word_synced or not self.times:
+            return
+        index = self._index_at(time_ms)
+        line = self.list_store.get_item(index)
+        if line is None:
+            return
+        sung = (index, bisect_right(line.starts, time_ms))
+        if sung == self._sung:
+            return
+        if self._sung and self._sung[0] != index:
+            old = self.labels.get(self._sung[0])
+            if old:
+                old.set_attributes(None)
+        label = self.labels.get(index)
+        if label is None:
+            return
+        label.set_attributes(line.attributes(time_ms))
+        self._sung = sung
 
     def _go_to(self, new_index):
         """Marks line new_index and scrolls it to the middle, unless the user
